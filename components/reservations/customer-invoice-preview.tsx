@@ -580,15 +580,19 @@ export function CustomerInvoicePreview({
                       Cancel order
                     </button>
                   )}
-                  {canCancelItems && !allIncluded && cancellableItems.length > 0 && (
+                  {canCancelItems && invoice.items.length > 0 && (
                     <button
                       className={secondaryButton + " text-red-700 hover:border-red-300"}
-                      disabled={busy}
+                      disabled={busy || allIncluded || cancellableItems.length === 0}
                       onClick={() => askToConfirm("cancelItems")}
-                      title="Cancel only the ticked items. The other items stay on the order."
+                      title={
+                        allIncluded
+                          ? "Untick the items to keep first. Only the ticked items are cancelled."
+                          : "Cancel only the ticked items. The other items stay on the order."
+                      }
                       type="button"
                     >
-                      Cancel selected ({cancellableItems.length})
+                      Cancel selected{allIncluded ? "" : " (" + cancellableItems.length + ")"}
                     </button>
                   )}
                 </>
