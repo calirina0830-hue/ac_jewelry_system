@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { moveReservations } from "@/actions/reservations";
+import { cancelReservationItems, moveReservations } from "@/actions/reservations";
 import { cancelShipment, confirmShipment, createItemRelease } from "@/actions/shipments";
 import { BUSINESS } from "@/lib/constants/business";
 import { formatCurrency, formatDate, formatOrderDateTime } from "@/lib/format";
@@ -27,7 +27,7 @@ import { canRoleTransitionReservation } from "@/lib/reservations/status";
 import type { ProfileRole } from "@/types/database";
 
 type ActionMessage = { status: "success" | "error"; message: string };
-type Confirmable = "release" | "delivered" | "cancelled";
+type Confirmable = "release" | "delivered" | "cancelled" | "cancelItems";
 
 // Today's local date as YYYY-MM-DD, the release form's default.
 function todayInputValue() {
@@ -48,6 +48,8 @@ const CONFIRM_TEXT: Record<Confirmable, (count: number) => string> = {
   cancelled: (count) =>
     "Cancel this order? Its items go back to stock." +
     (count > 1 ? " (" + count + " reservations)" : ""),
+  cancelItems: (count) =>
+    "Cancel " + count + " selected item" + (count === 1 ? "" : "s") + "? They are removed from the order.",
 };
 
 const STATUS_TONE = {
@@ -215,11 +217,22 @@ export function CustomerInvoicePreview({
         canRoleTransitionReservation(role, r.status, "cancelled"),
     ),
   };
+  // Ticked items that can be cancelled one by one: active Reserved orders,
+  // no unfinished release. Same permission as Cancel order.
+  const canCancelItems = canRoleTransitionReservation(role, "reserved", "cancelled");
+  const cancellableItems = displayInvoice.items.filter((item) => {
+    const reservation = invoice.reservations.find((r) => r.id === item.reservationId);
+    return (
+      reservation?.status === "reserved" && !reservation.archived && !item.pendingRelease
+    );
+  });
   const orderStatus = describeOrderStatus(invoice);
   const confirmCount =
     confirming === "release"
       ? releasableItems.length
-      : confirming
+      : confirming === "cancelItems"
+        ? cancellableItems.length
+        : confirming
         ? movable[confirming].length
         : 0;
 
@@ -236,6 +249,25 @@ export function CustomerInvoicePreview({
       movable[to].map((r) => ({ id: r.id, updatedAt: r.updatedAt })),
       to,
     );
+    return finish(result);
+  }
+
+  async function cancelSelectedItems() {
+    if (busy || cancellableItems.length === 0) return;
+    setBusy(true);
+    setMessage(null);
+    const reservationIds = [...new Set(cancellableItems.map((item) => item.reservationId))];
+    const result = await cancelReservationItems(
+      reservationIds.map((reservationId) => ({
+        reservationId,
+        updatedAt:
+          invoice.reservations.find((r) => r.id === reservationId)?.updatedAt ?? "",
+        itemIds: cancellableItems
+          .filter((item) => item.reservationId === reservationId)
+          .map((item) => item.id),
+      })),
+    );
+    if (result.status === "success") setExcludedIds([]);
     return finish(result);
   }
 
@@ -488,7 +520,7 @@ export function CustomerInvoicePreview({
                 </span>
                 <button
                   className={
-                    (confirming === "cancelled"
+                    (confirming === "cancelled" || confirming === "cancelItems"
                       ? "bg-red-700 hover:bg-red-800"
                       : "bg-ink hover:bg-gold-dark") +
                     " inline-flex h-8 items-center rounded-lg px-3 text-sm font-bold text-white transition disabled:opacity-50"
@@ -497,7 +529,9 @@ export function CustomerInvoicePreview({
                   onClick={() =>
                     void (confirming === "release"
                       ? releaseIncluded()
-                      : moveOrder(confirming))
+                      : confirming === "cancelItems"
+                        ? cancelSelectedItems()
+                        : moveOrder(confirming))
                   }
                   type="button"
                 >
@@ -544,6 +578,17 @@ export function CustomerInvoicePreview({
                       type="button"
                     >
                       Cancel order
+                    </button>
+                  )}
+                  {canCancelItems && !allIncluded && cancellableItems.length > 0 && (
+                    <button
+                      className={secondaryButton + " text-red-700 hover:border-red-300"}
+                      disabled={busy}
+                      onClick={() => askToConfirm("cancelItems")}
+                      title="Cancel only the ticked items. The other items stay on the order."
+                      type="button"
+                    >
+                      Cancel selected ({cancellableItems.length})
                     </button>
                   )}
                 </>

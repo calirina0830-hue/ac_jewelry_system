@@ -1102,6 +1102,184 @@ export async function updateReservationInvoiceItems(
   return { status: "success", message: "Invoice items saved." };
 }
 
+/**
+ * Cancels the selected items of one customer's invoice. Only the quantity not
+ * yet released is cancelled; released quantities stay on their orders. When
+ * an order would have nothing left, the whole order is cancelled instead.
+ * Each order is saved on its own, in one database step, so a failure leaves
+ * that order unchanged. Same permission as Cancel order.
+ */
+export async function cancelReservationItems(
+  entries: Array<{ reservationId: string; updatedAt: string; itemIds: string[] }>,
+): Promise<InvoiceMutationResult> {
+  const authorization = await authorizeRoles(WRITE_ROLES);
+  if (
+    !authorization ||
+    !canRoleTransitionReservation(authorization.profile.role, "reserved", "cancelled")
+  ) {
+    return { status: "error", message: "You do not have permission to cancel items." };
+  }
+  if (!Array.isArray(entries) || !entries.length || entries.length > 200) {
+    return { status: "error", message: "Select at least one item to cancel." };
+  }
+
+  const supabase = await createClient();
+  let cancelledItems = 0;
+  const failures: string[] = [];
+
+  for (const entry of entries) {
+    const parsedId = reservationIdSchema.safeParse(entry?.reservationId);
+    const parsedVersion = reservationStatusTransitionSchema.shape.updatedAt.safeParse(
+      entry?.updatedAt,
+    );
+    const itemIds = Array.isArray(entry?.itemIds)
+      ? [...new Set(entry.itemIds.filter((id) => reservationIdSchema.safeParse(id).success))]
+      : [];
+    if (!parsedId.success || !parsedVersion.success || !itemIds.length) {
+      failures.push("Invalid selection.");
+      continue;
+    }
+    const reservationId = parsedId.data;
+
+    const [{ data: reservation }, { data: currentItems }, { data: shipments }] =
+      await Promise.all([
+        supabase
+          .from("reservations")
+          .select("id, customer_id, status, archived_at, discount, downpayment, notes, updated_at")
+          .eq("id", reservationId)
+          .maybeSingle(),
+        supabase
+          .from("reservation_items")
+          .select("id, stock_item_id, quantity, unit_price, discount, ordered_at")
+          .eq("reservation_id", reservationId)
+          .order("created_at"),
+        supabase
+          .from("reservation_shipments")
+          .select("id, status")
+          .eq("reservation_id", reservationId),
+      ]);
+    if (!reservation || !currentItems) {
+      failures.push("An order could not be loaded.");
+      continue;
+    }
+    if (reservation.archived_at || reservation.status !== "reserved") {
+      failures.push("Only items of active Reserved orders can be cancelled.");
+      continue;
+    }
+    if (itemIds.some((id) => !currentItems.some((item) => item.id === id))) {
+      failures.push("An item is no longer on its order. Refresh and try again.");
+      continue;
+    }
+
+    const activeShipments = (shipments ?? []).filter(
+      (shipment) => shipment.status === "pending" || shipment.status === "shipped",
+    );
+    const { data: shipmentItems } = activeShipments.length
+      ? await supabase
+          .from("reservation_shipment_items")
+          .select("shipment_id, reservation_item_id, quantity")
+          .in(
+            "shipment_id",
+            activeShipments.map((shipment) => shipment.id),
+          )
+      : { data: [] };
+    const pendingIds = new Set(
+      activeShipments.filter((s) => s.status === "pending").map((s) => s.id),
+    );
+    if (
+      (shipmentItems ?? []).some(
+        (line) => pendingIds.has(line.shipment_id) && itemIds.includes(line.reservation_item_id),
+      )
+    ) {
+      failures.push("An item has an unfinished release. Confirm or undo it first.");
+      continue;
+    }
+    const releasedByItem = new Map<string, number>();
+    for (const line of shipmentItems ?? []) {
+      releasedByItem.set(
+        line.reservation_item_id,
+        (releasedByItem.get(line.reservation_item_id) ?? 0) + Number(line.quantity),
+      );
+    }
+
+    const keptItems = currentItems.flatMap((item) => {
+      const quantity = itemIds.includes(item.id)
+        ? (releasedByItem.get(item.id) ?? 0)
+        : Number(item.quantity);
+      if (quantity <= 0) return [];
+      return [
+        {
+          reservationItemId: item.id,
+          stockItemId: item.stock_item_id,
+          quantity,
+          sellingPrice: Math.round(Number(item.unit_price) * 100),
+          discount: Math.round(Number(item.discount ?? 0) * 100),
+          orderedAt: item.ordered_at ?? undefined,
+        },
+      ];
+    });
+
+    let errorMessage: string | null = null;
+    if (keptItems.length === 0) {
+      // Nothing would be left: cancel the whole order, as Cancel order does.
+      const { error } = await supabase.rpc("transition_reservation_status", {
+        p_reservation_id: reservationId,
+        p_new_status: "cancelled",
+        p_expected_updated_at: parsedVersion.data,
+      });
+      if (error) errorMessage = error.message;
+    } else {
+      const { error } = await supabase.rpc("update_reservation_with_payment_adjustment", {
+        p_reservation_id: reservationId,
+        p_expected_updated_at: parsedVersion.data,
+        p_customer_id: reservation.customer_id,
+        p_discount: reservation.discount,
+        p_downpayment: reservation.downpayment,
+        p_notes: reservation.notes,
+        p_items: toRpcItems(keptItems),
+      });
+      if (error) errorMessage = error.message;
+    }
+
+    if (errorMessage) {
+      console.error("Item cancel failed:", errorMessage);
+      failures.push(
+        errorMessage.includes("stale_reservation")
+          ? "An order changed. Refresh the page and try again."
+          : errorMessage.includes("payment_exceeds_balance") ||
+              errorMessage.includes("downpayment_exceeds_total")
+            ? "The downpayment is more than what would be left on the order. Lower the downpayment first, or cancel the whole order."
+            : mapReservationDatabaseError(errorMessage).message,
+      );
+      continue;
+    }
+
+    cancelledItems += itemIds.length;
+    revalidateReservationPaths(reservationId);
+    await logActivity(supabase, {
+      action: keptItems.length === 0 ? "reservation_cancelled" : "reservation_edited",
+      entityType: "reservation",
+      entityId: reservationId,
+      description:
+        keptItems.length === 0
+          ? "Cancelled reservation by cancelling all of its items from the customer invoice."
+          : "Cancelled " + itemIds.length + " item(s) from the customer invoice.",
+      metadata: { customer_id: reservation.customer_id, cancelled_item_ids: itemIds },
+    });
+  }
+
+  revalidateReservationPaths();
+  const done =
+    cancelledItems + " item" + (cancelledItems === 1 ? " was" : "s were") + " cancelled.";
+  if (failures.length) {
+    return {
+      status: "error",
+      message: (cancelledItems ? done + " " : "") + "Not cancelled: " + failures.join(" "),
+    };
+  }
+  return { status: "success", message: done };
+}
+
 export async function archiveReservation(id: string): Promise<void> {
   const authorization = await authorizeRoles(["admin"]);
   const parsedId = reservationIdSchema.safeParse(id);
