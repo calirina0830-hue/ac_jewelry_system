@@ -373,12 +373,13 @@ export default async function ShipmentsPage({
                       </td>
                       <td className="px-5 py-4">
                         <div className="flex justify-end gap-2">
-                          <Link
+                          {/* Plain <a>: Link would prefetch (generate and log) every row's PDF. */}
+                          <a
                             className="text-gold-dark"
                             href={"/shipments/" + shipment.id + "/pdf"}
                           >
                             PDF
-                          </Link>
+                          </a>
                         </div>
                       </td>
                     </tr>

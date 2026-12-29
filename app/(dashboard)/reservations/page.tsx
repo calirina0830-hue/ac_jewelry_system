@@ -802,7 +802,9 @@ export default async function ReservationsPage({
             >
               Import Live Orders
             </Link>
-            <Link
+            {/* Plain <a>, not <Link>: Link prefetches in production, which ran the
+                export (and logged "csv_exported") on every page view. */}
+            <a
               className="inline-flex h-11 items-center rounded-xl border border-border bg-white px-5 text-sm font-semibold text-ink hover:border-gold"
               href={
                 "/reservations/export?" +
@@ -810,7 +812,7 @@ export default async function ReservationsPage({
               }
             >
               Export CSV
-            </Link>
+            </a>
           </>
         )}
       </PageHeader>

@@ -146,12 +146,13 @@ export function LiveOrderImport() {
                   CSV or XLSX, up to 5 MB and 2,000 order rows.
                 </p>
               </div>
-              <Link
+              {/* Plain <a>: a file download should not be prefetched by <Link>. */}
+              <a
                 className="rounded-xl border border-border px-4 py-2.5 text-sm font-bold text-ink hover:border-gold"
                 href="/reservations/import/template"
               >
                 Download Template
-              </Link>
+              </a>
             </div>
 
             <button
